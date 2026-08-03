@@ -316,3 +316,85 @@ def test_predict_batch_returns_400_for_invalid_models_json_shape() -> None:
 
     assert response.status_code == 400
     assert "JSON array" in response.json()["detail"]
+
+
+JSON_PREDICT_BODY = {
+    "compound_id": "compound-1",
+    "input_structure": "CCO",
+    **SINGLE_MODEL,
+}
+
+
+def test_predict_json_reads_body_and_returns_json(monkeypatch) -> None:
+    monkeypatch.setattr("qsardb_client.server.RemotePredictorClient", FakeRemotePredictorClient)
+
+    response = client.post("/predict", json=JSON_PREDICT_BODY)
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload) == 1
+    assert payload[0]["compound_id"] == "compound-1"
+    assert payload[0]["handle"] == "10967/257"
+    assert payload[0]["raw_response"] == "mpC = 13.8"
+
+
+def test_predict_json_returns_csv(monkeypatch) -> None:
+    monkeypatch.setattr("qsardb_client.server.RemotePredictorClient", FakeRemotePredictorClient)
+
+    response = client.post("/predict", json={**JSON_PREDICT_BODY, "format": "csv"})
+
+    assert response.status_code == 200
+    dataframe = pd.read_csv(io.BytesIO(response.content))
+    assert dataframe.loc[0, "compound_id"] == "compound-1"
+
+
+def test_predict_json_passes_runtime_options_to_remote_client(monkeypatch) -> None:
+    monkeypatch.setattr("qsardb_client.server.RemotePredictorClient", FakeRemotePredictorClient)
+
+    response = client.post(
+        "/predict",
+        json={
+            **JSON_PREDICT_BODY,
+            "concurrency": 4,
+            "request_delay_seconds": 0.25,
+            "retry_delay_seconds": 0.5,
+            "retries": 5,
+        },
+    )
+
+    assert response.status_code == 200
+    assert FakeRemotePredictorClient.init_kwargs == {
+        "retries": 5,
+        "retry_delay_seconds": 0.5,
+        "request_delay_seconds": 0.25,
+        "concurrency": 4,
+    }
+
+
+def test_predict_json_returns_422_for_missing_required_field() -> None:
+    incomplete_body = {key: value for key, value in JSON_PREDICT_BODY.items() if key != "model_id"}
+
+    response = client.post("/predict", json=incomplete_body)
+
+    assert response.status_code == 422
+
+
+def test_predict_json_rejects_unknown_fields() -> None:
+    response = client.post("/predict", json={**JSON_PREDICT_BODY, "unexpected_field": "nope"})
+
+    assert response.status_code == 422
+
+
+def test_predict_multipart_still_works_alongside_json(monkeypatch) -> None:
+    """Guards against the dual-mode dispatcher regressing the legacy path."""
+
+    monkeypatch.setattr("qsardb_client.server.RemotePredictorClient", FakeRemotePredictorClient)
+
+    response = client.post(
+        "/predict",
+        data={"format": "json", **SINGLE_MODEL},
+        files={"input": ("compounds.csv", COMPOUNDS_CSV, "text/csv")},
+    )
+
+    assert response.status_code == 200
+    assert response.json()[0]["compound_id"] == "compound-1"
